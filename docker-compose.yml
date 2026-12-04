@@ -1,0 +1,195 @@
+# Живёт в Docker/, но compose сам лежит в корне репозитория проекта.
+# Без явного name проект назывался бы по имени каталога (docker), и compose
+# не увидел бы существующий контейнер comfyui, том comfy-pip-cache и сеть.
+name: confyui
+
+services:
+  comfyui:
+    mem_limit: 36g
+    memswap_limit: 64g
+    # Только ComfyUI получает право уходить в swap (28G) — см.
+    # /etc/systemd/system/comfy.slice.d/10-memoryswap.conf и
+    # system.slice.d/10-memoryswap.conf (MemorySwapMax=0), иначе при OOM
+    # ядро вытесняло бы в общий swap любые контейнеры (CI, gitea).
+    cgroup_parent: comfy.slice
+    # Контекст сборки остаётся корнем /media/confyui: Dockerfile копирует
+    # wheels/, src/ComfyUI/ и custom_nodes/, а правила исключения лежат в
+    # /media/confyui/.dockerignore (models/, output/, input/, user/ - иначе
+    # контекст раздувается на 319 GB и уходит в dockerd целиком).
+    #
+    # С 2026-10-05 собирается основной Docker/Dockerfile: torch 2.9.0+cu130,
+    # triton 3.5.0, nunchaku 1.2.1, facexlib 0.3.0 + filterpy уже внутри.
+    # Внимание: torch 2.7 (facexlib-overlay) и sageattention больше не варианты.
+    # Образ единственный: comfyui:local. Старые образы-откаты удалены 2026-10-05.
+    # Если понадобится откат — пересобрать Docker/Dockerfile.overlay с нуля.
+    build:
+      context: ..
+      dockerfile: Docker/Dockerfile
+    image: comfyui:local
+    container_name: comfyui
+    restart: unless-stopped
+
+    ports:
+      - "8188:8188"
+
+    volumes:
+      # Код ComfyUI - из тома, чтобы можно было обновлять через git pull на хосте.
+      # Монтируем /media/confyui/src/ComfyUI (а не /media/confyui/src), иначе
+      # код окажется в /app/ComfyUI/main.py и CMD python3 main.py не найдёт файл.
+      #
+      # С 2026-10-05 смонтирован :ro - контейнер не может дописать в ядро ComfyUI.
+      # Хостский каталог при этом остаётся rw, поэтому обновление через git pull
+      # на хосте работает ровно как раньше; меняется только то, что контейнер
+      # туда не пишет.
+      #
+      # От чего защищает. pip-зависимости живут в слое контейнера
+      # (/usr/local/lib/python3.11/dist-packages), поэтому сломанная зависимость
+      # чинится пересозданием контейнера. А вот правка .py в ядре лежит на хосте
+      # и переживает ЛЮБОЕ пересоздание - такой ущерб без :ro остался бы навсегда.
+      # Это две независимые защиты, :ro закрывает вторую.
+      #
+      # Проверено на одноразовом контейнере из этого же образа: /app:ro стартует,
+      # контейнер healthy, ни одного PermissionError/traceback. __pycache__
+      # (Python пишет .pyc при импорте) на :ro молча пропускается, ошибок нет.
+      # Каталоги данных остаются rw - вложенный bind-mount перекрывает
+      # read-only родителя, это проверено тем же прогоном (user/output/input/
+      # logs/temp-ssd писались штатно, ноды распознались).
+      #
+      # Известные пути записи в /app, которых обычный старт НЕ касается:
+      #   - comfy_api/internal/async_to_sync.py:807 - генератор пишет
+      #     generated/*.pyi рядом с модулем; обёрнут в try, ошибка уйдёт молча;
+      #   - app/frontend_management.py:403 -> CUSTOM_FRONTENDS_ROOT=
+      #     /app/web_custom_versions; срабатывает только со сторонним
+      #     фронтенд-провайдером, обычный старт берёт фронтенд из
+      #     /usr/local/lib/python3.11/dist-packages/comfyui_frontend_package/static.
+      #
+      # ВАЖНО: mount применяется только при пересоздании контейнера. Текущий
+      # контейнер продолжает работать со старыми (rw) mounts до
+      # docker compose up -d --force-recreate comfyui.
+      - /media/confyui/src/ComfyUI:/app:ro
+      # Ноды - отдельный том. Клонируются на хост (см. custom_nodes/),
+      # иначе volume /media/confyui/src:/app стёр бы ноды из образа.
+      - /media/confyui/custom_nodes:/app/custom_nodes
+      - /media/confyui/models:/app/models
+      - /media/confyui/input:/app/input
+      - /media/confyui/output:/app/output
+      - /media/confyui/user:/app/user
+      # /media/confyui/temp:/app/temp больше НЕ монтируется: docker mountpoint
+      # нельзя удалить, а ComfyUI на старте делает shutil.rmtree(temp_dir)
+      # (app/assets/lifecycle.py:83-97) и получает EBUSY. Симптом был:
+      #   "Failed to remove temp directory /app/temp: [Errno 16] Device or
+      #    resource busy — excluding from scan for this process"
+      # Ключ — отдельный mountpoint + подкаталог внутри него: rmtree подкаталога
+      # проходит (проверено), mountpoint остаётся целым. Каталог пересоздаёт
+      # main.py:551 (os.makedirs(..., exist_ok=True)) на каждом старте.
+      # Файлы temp'а — мусор (превью, вырезанные фоны), поэтому отдельный SSD.
+      - /media/ssd120/comfyui-temp:/app/temp-ssd
+      - /media/confyui/logs:/app/logs
+      # Кэш pip отдельно, иначе каждый rebuild тянет заново
+      - comfy-pip-cache:/root/.cache/pip
+
+    environment:
+      - TZ=Europe/Moscow
+      - NVIDIA_VISIBLE_DEVICES=1
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      # Внутри контейнера пробрасывается ровно одна карта, и она всегда cuda:0.
+      # CUDA_VISIBLE_DEVICES=1 здесь означал бы «карту с индексом 1», которой нет.
+      - CUDA_VISIBLE_DEVICES=0
+      - HF_HOME=/app/models/huggingface
+      - COMFYUI_PORT=8188
+      # Реальная ОЗУ узла - 72 GiB (75497472 kB по /proc/meminfo на хосте и
+      # столько же в docker info: 77309411328 байт = 73728 MiB).
+      # Внутри контейнера /proc/meminfo отдаёт 97685932 kB (95396 MB), и так же
+      # отдают ВСЕ контейнеры этого демона, включая свежий docker run из того же
+      # образа; boot_id там тоже не совпадает с хостовым. То есть значение из
+      # /proc/meminfo внутри контейнера достоверным считать нельзя, и без
+      # переопределения ComfyUI печатает в стартовом логе "total RAM 95396 MB",
+      # то есть на 33% больше фактического объёма.
+      # Значение режется лимитом cgroup: virtual_memory_total() из
+      # comfy/system_memory.py возвращает min(COMFY_TOTAL_RAM_MB, mem_limit),
+      # то есть при mem_limit: 36g ComfyUI видит 36G, а не 72G, и стейджит
+      # модели в этот бюджет. virtual_memory_available() также режется лимитом.
+      - COMFY_TOTAL_RAM_MB=73728
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ['1']
+              capabilities: [gpu]
+
+    # --highvram убран 2026-10-12: держал модели в VRAM и выключал dynamic VRAM,
+    # из-за чего проходил только первый промпт (encoder 15G + diffusion 20G + VAE
+    # 2.7G не влезают в 24G одновременно), повторные падали с torch.OutOfMemoryError.
+    # --bf16-*: ускорение на Ampere.
+    # Внимание: --use-flash-attention убран. flash-attn несовместим с
+    # torch 2.9 под cp311 (официальных сборок нет), внимание обслуживает
+    # встроенный SDPA-флеш torch. Флаг без установленного flash_attn
+    # приводит к падению старта.
+    # --enable-triton-backend УБРАН 2026-10-05: на triton 3.5.0 (штатный для
+    # torch 2.9) JIT-компилятор падает с Segmentation fault прямо в своём
+    # AST-обходе при компиляции ядра apply_rope_split_half:
+    #   comfy_kitchen/backends/triton/rope.py:205 -> triton/jit.py:419 -> compile
+    #   -> make_ir -> code_generator.py:1606 ast_to_ttir -> visit_Module ->
+    #   code_generator.py:316 __init__ -> Fatal Python error: Segmentation fault
+    # Падает текстовый энкодер Qwen3-VL 32B на первом же RoPE, то есть до
+    # сэмплирования: nodes_minimax_h3.py:157 -> qwen3vl.py:66 preprocess_embed
+    # -> qwen35.py:514 -> llama.py:612 apply_rope. Это не OOM (энкодер грузится
+    # целиком, 14960 MB, full load: True), SIGSEGV не ловится и перезапускает
+    # весь ComfyUI. Убийца - строка "--enable-triton-backend": без неё
+    # comfy_kitchen выбирает backend cuda, у которого, судя по логу старта,
+    # возможностей БОЛЬШЕ, чем у triton (gemv_awq_w4a16, scaled_mm_nvfp4,
+    # fp16_conv3d, group_norm_silu_pad3d, sol_attn в cuda есть, в triton нет).
+    # Проверять в логах: выбрана строка "Found comfy_kitchen backend cuda:
+    # available: True", а строка про triton должна исчезнуть.
+    #
+    # --temp-directory: подкаталог /app/temp-ssd/work внутри SSD-mountpoint, а не
+    # сам mountpoint. ComfyUI чистит temp через shutil.rmtree на старте
+    # (app/assets/lifecycle.py:88); rmtree("/app/temp-ssd") вернул бы EBUSY,
+    # rmtree("/app/temp-ssd/work") проходит, а каталог восстанавливает
+    # main.py:551 (os.makedirs(..., exist_ok=True)).
+    # ВНИМАНИЕ: комментарии внутри блока command: > попадают в саму строку,
+    # docker compose считает это аргументом и падает с "invalid command line
+    # string" - поэтому пояснения живут выше, а не внутри команды.
+    command: >
+      python3 main.py
+      --listen 0.0.0.0
+      --port 8188
+      --output-directory /app/output
+      --input-directory /app/input
+      --temp-directory /app/temp-ssd/work
+      --bf16-unet
+      --bf16-vae
+      --disable-comfy-compiler
+      --disable-dynamic-vram
+
+    shm_size: "2gb"
+
+    # internal_net — внешняя сеть (172.19.0.0/16), в ней уже есть RAG_ollama.
+    # Нужна, чтобы comfyui-ollama обращался к Ollama по имени контейнера,
+    # а не по IP: http://RAG_ollama:11434
+    networks:
+      - default
+      - internal_net
+
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8188/ > /dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+    logging:
+      driver: journald
+      options:
+        tag: "{{.Name}}"
+
+volumes:
+  comfy-pip-cache:
+    name: comfy-pip-cache
+
+networks:
+  # Уже создана вручную, compose только подключается к ней
+  internal_net:
+    external: true

@@ -1,0 +1,21 @@
+# Данные и модели - это volume, в контекст сборки они не попадают.
+# Иначе 700 ГБ моделей улетят в build context.
+# ВАЖНО: custom_nodes/ здесь НЕ исключаем - это часть исходников ComfyUI
+# (src/ComfyUI/custom_nodes), Dockerfile туда клонирует ноды.
+# Кастомные ноды пользователя живут в /media/confyui/custom_nodes и монтируются отдельно.
+models/
+input/
+output/
+user/
+temp/
+logs/
+
+# Кэши
+.git/
+**/__pycache__/
+**/*.pyc
+**/*.log
+*.tar.gz
+
+# ВАЖНО: wheels/ исключать нельзя - Dockerfile копирует отсюда
+# nunchaku и flash_attn. Сборка упадёт без них.

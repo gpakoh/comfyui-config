@@ -1,0 +1,40 @@
+# MiniMax-H3: перекрытие только режима памяти.
+#
+# Основной docker-compose.yml остаётся неизменным: Z-Image Turbo требует
+# --highvram, и трогать production-строку нельзя.
+#
+# Почему нужен отдельный режим памяти:
+#   Модель minimax_h3_fl2va_pruned_int8_convrot занимает ~20 GB при
+#   bf16-весах, видеокарта — 24 GB. С --highvram ComfyUI не включает
+#   потоковый оффлоад блоков и пытается удержать модель целиком, из-за чего
+#   sampler падает с OutOfMemoryError на model.to(offload_device):
+#     Comfy/model_patcher.py:1282 partially_load -> detach -> unpatch_model
+#   Наблюдаемый пик: 24098 из 24576 MiB, свободно ~478 MiB.
+#
+#   Суффикс convrot в имени чекпоинта означает, что модель рассчитана на
+#   потоковый оффлоад. Поэтому здесь --highvram убирается, а остальные флаги
+#   остаются ровно как в production, чтобы A/B отличался одной переменной.
+#
+# Запуск MiniMax:
+#   docker compose -f /media/confyui/Docker/docker-compose.yml \
+#                  -f /media/confyui/Docker/docker-compose.minimax.yml \
+#     up -d --force-recreate --no-build comfyui
+#
+# Вариант с SageAttention удалён 2026-10-05 вместе с образом
+# comfyui:local-sage-2.2.0. Рабочий образ единственный: comfyui:local.
+#
+# Возврат к production baseline (Z-Image, --highvram):
+#   docker compose -f /media/confyui/Docker/docker-compose.yml \
+#     up -d --force-recreate --no-build comfyui
+
+services:
+  comfyui:
+    command: >
+      python3 main.py
+      --listen 0.0.0.0
+      --port 8188
+      --output-directory /app/output
+      --input-directory /app/input
+      --temp-directory /app/temp-ssd/work
+      --bf16-unet
+      --bf16-vae

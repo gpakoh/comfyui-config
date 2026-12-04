@@ -1,0 +1,47 @@
+# Тонкий слой поверх comfyui:local. Содержит ровно то, что чинится без
+# пересборки большого образа: facexlib + filterpy.
+#
+# Почему не основной Dockerfile: comfyui:local весит 24.1 GB, на хосте
+# свободно ~12 GB, полная пересборка не помещается. Основной Dockerfile при
+# этом уже исправлен (facexlib 0.3.0 + filterpy в нём есть) — как только
+# освободится место, достаточно вернуть в compose dockerfile: Docker/Dockerfile
+# и image: comfyui:local, и отдельный образ не понадобится.
+#
+# Что чинит:
+#   facexlib 0.1.1 с PyPI - заглушка (3 KB, ноль .py файлов, только dist-info).
+#   Настоящий facexlib 0.3.0 живёт только в git xinntao/facexlib; wheel собран
+#   заранее и лежит в wheels/. Из-за пустышки nunchaku/pipeline/pipeline_flux_pulid.py
+#   падал на `from facexlib.parsing import init_parsing_model`, и четыре ноды
+#   NunchakuPulidApply, NunchakuPulidLoader, NunchakuPuLIDLoaderV2 и
+#   NunchakuFluxPuLIDApplyV2 не импортировались.
+#   filterpy обязателен: facexlib/__init__.py -> .tracking -> kalman_tracker.py
+#   -> filterpy.kalman. На PyPI filterpy только sdist (.zip), --only-binary его
+#   не берёт, поэтому wheel 1.4.5 тоже собран заранее.
+#   --no-deps: numpy/Pillow/scipy/torch/torchvision/tqdm/numba в образе уже есть,
+#   а opencv-python из requirements facexlib трогать нельзя - в образе
+#   намеренно opencv-python-headless.
+FROM comfyui:local
+
+COPY wheels/facexlib-0.3.0-py3-none-any.whl wheels/filterpy-1.4.5-py3-none-any.whl /wheels/
+
+RUN python3 -m pip install --no-cache-dir --no-index --find-links=/wheels --no-deps \
+        "facexlib==0.3.0" filterpy \
+    && rm -rf /wheels
+
+# Пустышка с PyPI прошла бы установку молча, поэтому проверяем именно то,
+# что импортирует nunchaku, и ломаем сборку при откате.
+# Проверка строго однострочная: python3 -c с `\` переносами после Dockerfile
+# получает отступы и падает с IndentationError ещё до импорта.
+RUN python3 -c "from facexlib.parsing import init_parsing_model; import facexlib, filterpy; print('SUCCESS: facexlib', facexlib.__version__, '| filterpy', filterpy.__version__, '| init_parsing_model OK')"
+
+# shim-пакет pynvml 13.x состоит только из _pynvml_redirector.pth + редиректора,
+# который перехватывает `import pynvml` и печатает FutureWarning при каждом
+# старте (источник шума - torch/cuda/__init__.py:61). Реальный модуль pynvml.py
+# лежит в nvidia-ml-py, который и требует ultralytics (nvidia-ml-py>=12.0.0),
+# поэтому убираем только shim: NVML и torch.cuda продолжают работать.
+# Переустанавливать nvidia-ml-py не нужно: он уже стоит в базовом образе, и
+# его не трогает uninstall (это отдельный дистрибутив, shim тянет его как
+# зависимость, а не владеет им). Требуем ultralytics: nvidia-ml-py>=12.0.0.
+RUN python3 -m pip uninstall -y pynvml \
+    && python3 -c "import pynvml, torch; assert torch.cuda._HAS_PYNVML; print('SUCCESS: pynvml shim removed, NVML from', pynvml.__file__)" \
+    && python3 -m pip check
