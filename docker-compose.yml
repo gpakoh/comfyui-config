@@ -90,10 +90,23 @@ services:
 
     environment:
       - TZ=Europe/Moscow
-      - NVIDIA_VISIBLE_DEVICES=1
+      # Физическая карта выбирается ТОЛЬКО по полному NVIDIA GPU UUID
+      # (например GPU-fe61ade2-d2c2-6c45-824f-5fea31d2abfd), а не по хостовому
+      # индексу 0/1: порядок нумерации nvidia-smi нестабилен между загрузками,
+      # обновлениями драйвера и сменой состава карт. Одна и та же переменная
+      # COMFYUI_GPU_UUID задаёт и device reservation ниже, и
+      # NVIDIA_VISIBLE_DEVICES, поэтому эти две настройки не могут разойтись.
+      # Значение обязательно: если оно не задано или пустое, compose падает
+      # ещё до создания контейнера. Формат UUID и его принадлежность карте на
+      # этом хосте проверяет scripts/preflight-gpu.sh (его вызывает
+      # scripts/compose-up.sh), потому что сам compose существование UUID
+      # проверить не умеет.
+      - "NVIDIA_VISIBLE_DEVICES=${COMFYUI_GPU_UUID:?COMFYUI_GPU_UUID must be set to a full NVIDIA GPU UUID, for example GPU-fe61ade2-d2c2-6c45-824f-5fea31d2abfd}"
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
-      # Внутри контейнера пробрасывается ровно одна карта, и она всегда cuda:0.
-      # CUDA_VISIBLE_DEVICES=1 здесь означал бы «карту с индексом 1», которой нет.
+      # Внутри однокарточного контейнера пробрасывается ровно одна карта, и она
+      # всегда cuda:0. Это локальный CUDA-индекс, а не физическая идентичность:
+      # CUDA_VISIBLE_DEVICES=1 здесь означал бы «вторую карту из проброшенных»,
+      # которой нет.
       - CUDA_VISIBLE_DEVICES=0
       - HF_HOME=/app/models/huggingface
       - COMFYUI_PORT=8188
@@ -116,7 +129,10 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ['1']
+              # То же значение, что и NVIDIA_VISIBLE_DEVICES выше: физическая
+              # карта по UUID, а не по хостовому индексу.
+              device_ids:
+                - "${COMFYUI_GPU_UUID:?COMFYUI_GPU_UUID must be set to a full NVIDIA GPU UUID, for example GPU-fe61ade2-d2c2-6c45-824f-5fea31d2abfd}"
               capabilities: [gpu]
 
     # --highvram убран 2026-10-12: держал модели в VRAM и выключал dynamic VRAM,
