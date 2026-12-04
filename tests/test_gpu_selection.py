@@ -30,12 +30,29 @@ UUID_RE = re.compile(
 )
 
 _MISSING = object()
+SYNTHETIC_UUIDS = [
+    "GPU-11111111-1111-1111-1111-111111111111",
+    "GPU-22222222-2222-2222-2222-222222222222",
+]
+
+
+@pytest.fixture(autouse=True)
+def inventory_fixture(tmp_path, monkeypatch):
+    # CI runs real Compose config but supplies deterministic inventory.
+    # Host acceptance leaves this disabled and queries real NVIDIA hardware.
+    if os.environ.get("COMFYUI_TEST_SYNTHETIC_GPU") == "1":
+        fake = tmp_path / "nvidia-smi"
+        fake.write_text("#!/bin/sh\n" + "\n".join(
+            "echo " + value for value in SYNTHETIC_UUIDS
+        ) + "\n")
+        fake.chmod(0o700)
+        monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
 
 
 def _require_tool(name: str) -> str:
     path = shutil.which(name)
     if not path:
-        pytest.skip(f"{name} недоступен в этом окружении")
+        pytest.fail(f"{name} is required for this acceptance suite")
     return path
 
 
@@ -48,12 +65,13 @@ def physical_gpu_uuids():
         check=False,
     )
     uuids = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    if result.returncode != 0 or not uuids:
-        pytest.skip("nvidia-smi не вернул ни одного GPU UUID")
+    assert result.returncode == 0, result.stderr
+    assert len(uuids) == 2 and len(set(uuids)) == 2
+    assert all(UUID_RE.fullmatch(value) for value in uuids)
     return uuids
 
 
-def compose_config(value=_MISSING):
+def compose_config(value=_MISSING, *, minimax=False):
     """Вернуть CompletedProcess реального docker compose config.
 
     Пустой --env-file нужен, чтобы локальный .env не влиял на негативные тесты.
@@ -72,6 +90,7 @@ def compose_config(value=_MISSING):
                 empty_env.name,
                 "-f",
                 str(COMPOSE_FILE),
+                *(["-f", str(REPO_ROOT / "docker-compose.minimax.yml")] if minimax else []),
                 "config",
                 "--format",
                 "json",
@@ -130,6 +149,18 @@ def test_compose_selects_each_physical_gpu_by_uuid():
         assert devices[0]["capabilities"] == ["gpu"]
 
 
+@pytest.mark.parametrize("minimax", [False, True])
+def test_both_modes_preserve_exact_gpu_binding(minimax):
+    for gpu_uuid in physical_gpu_uuids():
+        result = compose_config(gpu_uuid, minimax=minimax)
+        assert result.returncode == 0, result.stderr
+        service = json.loads(result.stdout)["services"]["comfyui"]
+        assert service["image"] == "comfyui:local"
+        assert service["environment"]["NVIDIA_VISIBLE_DEVICES"] == gpu_uuid
+        assert service["environment"]["CUDA_VISIBLE_DEVICES"] == "0"
+        assert service["deploy"]["resources"]["reservations"]["devices"][0]["device_ids"] == [gpu_uuid]
+
+
 def test_compose_fails_when_uuid_is_missing():
     result = compose_config(_MISSING)
     assert result.returncode != 0
@@ -144,9 +175,6 @@ def test_compose_fails_when_uuid_is_empty():
 
 def test_configs_for_two_gpus_differ_only_in_gpu_identity():
     uuids = physical_gpu_uuids()
-    if len(uuids) < 2:
-        pytest.skip("для сравнения нужны две физические GPU")
-
     first = rendered(uuids[0])
     second = rendered(uuids[1])
     assert first != second

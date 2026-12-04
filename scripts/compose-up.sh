@@ -1,40 +1,27 @@
 #!/usr/bin/env bash
-# Безопасный запуск ComfyUI: сначала preflight COMFYUI_GPU_UUID, затем
-# docker compose up без сборки и без скачивания образа.
-#
-# Примеры:
-#   COMFYUI_GPU_UUID=GPU-... scripts/compose-up.sh
-#   COMFYUI_GPU_UUID=GPU-... scripts/compose-up.sh -f docker-compose.minimax.yml
-#   COMFYUI_GPU_UUID=GPU-... scripts/compose-up.sh -- --force-recreate
-#
-# Всё до `--` — глобальные опции docker compose (например -f override.yml).
-# Всё после `--` — опции команды `up` (например --force-recreate).
-#
-# Скрипт НЕ выполняет физическое переключение GPU и не останавливает другие
-# сервисы. Он лишь проверяет, что выбранная карта существует, и передаёт
-# управление compose. Аренда GPU — ответственность внешнего контроллера
-# infra-quart (см. README, раздел про интеграционный контракт).
+# Host-controller entrypoint. Does NOT grant GPU ownership or drain work.
+# Only the fixed MiniMax override and optional force recreation are accepted.
 set -euo pipefail
-
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(dirname "${script_dir}")"
-
-compose_args=()
+repo_root="$(dirname "$script_dir")"
+files=(-f docker-compose.yml)
 up_args=()
-seen_separator=0
-for arg in "$@"; do
-  if [ "${seen_separator}" -eq 0 ] && [ "${arg}" = "--" ]; then
-    seen_separator=1
-    continue
-  fi
-  if [ "${seen_separator}" -eq 1 ]; then
-    up_args+=("${arg}")
-  else
-    compose_args+=("${arg}")
-  fi
-done
-
+if [[ "${1:-}" == -f && "${2:-}" == docker-compose.minimax.yml ]]; then
+  files+=(-f docker-compose.minimax.yml)
+  shift 2
+fi
+if [[ "${1:-}" == -- && "${2:-}" == --force-recreate ]]; then
+  up_args+=(--force-recreate)
+  shift 2
+fi
+if (( $# != 0 )); then
+  echo 'ERROR: allowed arguments: [-f docker-compose.minimax.yml] [-- --force-recreate]' >&2
+  exit 2
+fi
+# Require explicit environment, not .env fallback. Ignore Compose project/
+# file/env selection knobs; the controller owns the trusted Docker context.
 "${script_dir}/preflight-gpu.sh"
-cd "${repo_root}"
-exec docker compose -f docker-compose.yml "${compose_args[@]}" \
-  up -d --no-build --pull never "${up_args[@]}" comfyui
+cd "$repo_root"
+export COMPOSE_REMOVE_ORPHANS=false
+exec docker compose --env-file /dev/null -p confyui "${files[@]}" \
+  up -d --no-build --pull never --no-deps "${up_args[@]}" comfyui

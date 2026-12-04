@@ -1,0 +1,26 @@
+name: GPU configuration CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  gpu-config:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check shell syntax and launch contract
+        run: |
+          bash -n scripts/preflight-gpu.sh
+          bash -n scripts/compose-up.sh
+          python3 -m unittest discover -s tests -p test_launch_contract.py
+      - name: Validate actual Compose with synthetic inventory
+        env:
+          COMFYUI_TEST_SYNTHETIC_GPU: "1"
+        run: |
+          docker compose version
+          python3 -m venv /tmp/comfyui-config-ci-venv
+          /tmp/comfyui-config-ci-venv/bin/python -m pip install pytest==8.4.2
+          /tmp/comfyui-config-ci-venv/bin/python -m pytest -q tests/test_gpu_selection.py
