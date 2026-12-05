@@ -125,28 +125,46 @@ docker build -f Docker/Dockerfile.sage -t comfyui:local-sage-2.2.0 .
 ## 4. Варианты запуска
 
 Все команды — из `/media/confyui/Docker`. `--no-build` обязателен: в основном compose
-есть `build:`, и compose попытался бы пересобрать 42 GB образ.
+есть `build:`, и compose попытался бы пересобрать 42 GB образ. `--pull never`
+дополнительно запрещает попытку скачать образ. Существующий `comfyui:local`
+не пересобирается и не скачивается.
+
+С 2026-12-04 физическая карта обязательна и задаётся только через
+`COMFYUI_GPU_UUID` — полный NVIDIA GPU UUID, а не хостовый индекс 0/1. Без неё
+compose падает до создания контейнера. Значение берётся из `.env` (см.
+`.env.example`) или из окружения вызывающей стороны. Предпочтительный путь —
+`scripts/compose-up.sh`: он сначала проверяет формат и наличие UUID на хосте,
+затем вызывает compose. Подробности — в разделе 9.
 
 Вариантов два, оба на одном образе `comfyui:local`:
 
 - **Production (Z-Image Turbo, `--highvram`)** — это текущий дефолт:
 
 ```
-docker compose -f docker-compose.yml up -d --force-recreate --no-build comfyui
+COMFYUI_GPU_UUID=GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx \
+  scripts/compose-up.sh -- --force-recreate
 ```
 
 - **MiniMax-H3 (без `--highvram`)**:
 
 ```
-docker compose -f docker-compose.yml -f docker-compose.minimax.yml \
-  up -d --force-recreate --no-build comfyui
+COMFYUI_GPU_UUID=GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx \
+  scripts/compose-up.sh -f docker-compose.minimax.yml -- --force-recreate
 ```
 
 Возврат к production:
 
 ```
-docker compose -f docker-compose.yml \
-  up -d --force-recreate --no-build comfyui
+COMFYUI_GPU_UUID=GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx \
+  scripts/compose-up.sh -- --force-recreate
+```
+
+Прямой вызов без скрипта тоже возможен, но тогда формат и существование UUID
+не проверяются — только непустота:
+
+```
+COMFYUI_GPU_UUID=GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx \
+  docker compose -f docker-compose.yml up -d --force-recreate --no-build --pull never comfyui
 ```
 
 ### Главная грабли: compose заменяет `command` целиком
@@ -280,24 +298,39 @@ grep -n "comfy.system_memory" /media/confyui/custom_nodes/ComfyUI-Crystools/gene
 
 ### Чеклист после любого старта
 
-1. `docker compose -f docker-compose.yml config -q` — конфиг валиден.
+1. `COMFYUI_GPU_UUID=... docker compose -f docker-compose.yml config -q` —
+   конфиг валиден (без переменной команда обязана падать).
 2. `docker ps` — контейнер `healthy`.
 3. `docker logs comfyui | grep -E "Set vram state|attention|total RAM"` —
    ровно одна строка vram state, одна строка attention, `total RAM 73728 MB`.
 4. `curl -s --noproxy '*' http://localhost:8188/system_stats` — HTTP 200,
    `ram_total` = 77309411328.
 5. Панель Crystools в UI — ~72 ГиБ, а не 93.
-6. `docker exec comfyui nvidia-smi --query-gpu=name,temperature.gpu --format=csv`
-   — RTX 3090, температура в норме.
+6. `docker exec comfyui nvidia-smi --query-gpu=uuid,name,temperature.gpu --format=csv`
+   — ровно одна карта, её UUID совпадает с `COMFYUI_GPU_UUID`, температура в норме.
 
 ### Откат
 
 ```
-docker compose -f docker-compose.yml up -d --force-recreate --no-build comfyui
+COMFYUI_GPU_UUID=GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx \
+  scripts/compose-up.sh -- --force-recreate
 ```
 
-Это всегда возвращает production baseline: образ `comfyui:local`, `--highvram`,
+Это возвращает production baseline: образ `comfyui:local`, `--highvram`,
 xFormers, переменная `COMFY_TOTAL_RAM_MB` на месте.
+
+До перехода на UUID основной compose использовал хостовый индекс `1`
+(`NVIDIA_VISIBLE_DEVICES=1`, `device_ids: ['1']`). Чтобы восстановить ровно ту
+же карту, перед первым запуском по новому контракту снимите UUID, который
+соответствовал индексу 1, и сохраните его:
+
+```
+nvidia-smi --query-gpu=index,uuid,pci.bus_id --format=csv,noheader
+```
+
+Дальше передавайте этот UUID как `COMFYUI_GPU_UUID`. После перезагрузки или
+обновления драйвера индекс мог измениться — UUID остаётся стабильным, поэтому
+ориентироваться нужно только на него.
 
 Откат на torch 2.7 больше не переключается готовым образом — `comfyui:local-py3110rc1-baseline`
 удалён 2026-10-05. Если откат понадобится, сначала пересобрать
@@ -357,3 +390,163 @@ xFormers, переменная `COMFY_TOTAL_RAM_MB` на месте.
 Вспомогательные скрипты лежат вне репозитория: `/media/ssd120/tmp/opencode/`
 (`flatten_wf.py`, `bench_h3.py`, `gpu_telemetry.py`) — при переустановке узла
 пересоздать заново.
+
+---
+
+## 9. Выбор физической GPU по UUID и контракт с infra-quart
+
+Связанные задачи: `infra-quart #910` (транзакционный контроллер) и
+`quart-core #376` (GPU Scheduler).
+
+### 9.1. Назначение `COMFYUI_GPU_UUID`
+
+- `COMFYUI_GPU_UUID` — полный NVIDIA GPU UUID вида
+  `GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+- Одна и та же переменная подставляется в два места `docker-compose.yml`:
+  `NVIDIA_VISIBLE_DEVICES` и
+  `deploy.resources.reservations.devices[].device_ids`. Поэтому Docker GPU
+  reservation и переменная контейнера не могут указать на разные карты.
+- Значение обязательно. Если оно не задано или пусто, compose падает на
+  интерполяции до создания контейнера.
+- Формат и наличие карты на хосте проверяет `scripts/preflight-gpu.sh`
+  (коды выхода: `2` — не задано/пусто/неверный формат, `3` — инвентаризация GPU недоступна, завершилась ошибкой или некорректна,
+  `4` — синтаксически верный, но такой карты нет). Обёртка
+  `scripts/compose-up.sh` вызывает preflight перед `docker compose up`.
+- ComfyUI сам физическую карту не выбирает и не переключает.
+
+### 9.2. Физический UUID и локальный CUDA-индекс — не одно и то же
+
+- Физическая идентичность карты — только UUID (и PCI bus ID). Хостовый индекс
+  `0`/`1` из `nvidia-smi` нестабилен: он может измениться после перезагрузки,
+  обновления драйвера или изменения состава карт. На 2026-12-04 фактическое
+  соответствие: `GPU-fe61ade2-d2c2-6c45-824f-5fea31d2abfd` — индекс 0,
+  bus `0A:00.0`; `GPU-223a3111-4438-495f-b712-7ed2ca42da90` — индекс 1,
+  bus `0C:00.0`. Опираться на эти индексы нельзя.
+- `CUDA_VISIBLE_DEVICES=0` внутри контейнера — локальный индекс единственной
+  проброшенной карты. Он всегда `0` и не является выбором физической карты.
+  Значение `1` внутри однокарточного контейнера указывало бы на несуществующую
+  вторую карту.
+- До перехода на UUID production использовал именно хостовый индекс `1`
+  (`NVIDIA_VISIBLE_DEVICES=1`, `device_ids: ['1']`). Это и был дефект: смысл
+  индекса зависел от порядка перечисления, а не от железа.
+
+### 9.3. Проверка конфигурации для обеих карт
+
+Синтаксис и подстановка:
+
+```
+COMFYUI_GPU_UUID=GPU-fe61ade2-d2c2-6c45-824f-5fea31d2abfd \
+  docker compose -f docker-compose.yml config -q
+
+COMFYUI_GPU_UUID=GPU-223a3111-4438-495f-b712-7ed2ca42da90 \
+  docker compose -f docker-compose.yml config -q
+```
+
+Проверка, что reservation и переменная контейнера совпадают:
+
+```
+COMFYUI_GPU_UUID=GPU-223a3111-4438-495f-b712-7ed2ca42da90 \
+  docker compose -f docker-compose.yml config --format json \
+  | python3 -c 'import json,sys; s=json.load(sys.stdin)["services"]["comfyui"]; \
+print(s["environment"]["NVIDIA_VISIBLE_DEVICES"]); \
+print(s["deploy"]["resources"]["reservations"]["devices"][0]["device_ids"]); \
+print("CUDA:", s["environment"]["CUDA_VISIBLE_DEVICES"])'
+```
+
+Ожидается: обе строки с UUID совпадают, `CUDA: 0`.
+
+Автоматические регрессионные тесты:
+
+```
+pytest -q tests/test_gpu_selection.py
+```
+
+Тесты вызывают реальный `docker compose config` и `scripts/preflight-gpu.sh`,
+берут UUID из живого `nvidia-smi`, проверяют обе карты, негативные сценарии
+(нет значения, пусто, неверный формат, неизвестный UUID), сохранение runtime-
+параметров и то, что конфигурации для двух карт отличаются **только** полем
+идентичности GPU. Тесты обязательны: отсутствие инструмента или двух разных GPU UUID приводит к ошибке. CI использует `COMFYUI_TEST_SYNTHETIC_GPU=1` для синтетической инвентаризации, но запускает реальный `docker compose config`. На хосте этот флаг не задаётся. `python3 -m unittest discover -s tests -p test_launch_contract.py` проверяет точные параметры запуска через изолированные подставные исполняемые файлы, без запуска контейнера.
+
+### 9.4. Безопасный запуск без пересборки образа
+
+- `scripts/compose-up.sh` запускает
+  `docker compose --env-file /dev/null -p confyui -f docker-compose.yml up -d --no-build --pull never --no-deps comfyui`.
+- `--no-build` запрещает сборку, `--pull never` запрещает попытку скачивания.
+  Существующий образ `comfyui:local` (~42.9 GB) не пересобирается и не
+  обновляется.
+- Сначала выполняется `scripts/preflight-gpu.sh`; при ошибке контейнер не
+  запускается.
+- Разрешённые опции строго ограничены: `-f docker-compose.minimax.yml` и/или
+  `-- --force-recreate` (в указанном порядке). Остальные параметры отклоняются.
+  Проект фиксирован как `confyui`, `COMPOSE_REMOVE_ORPHANS=false`, `--no-deps`.
+  Контроллер обязан использовать проверенное окружение Docker на нужном хосте.
+
+### 9.5. Ограничения самостоятельного запуска ComfyUI
+
+- ComfyUI не арендует и не освобождает GPU, не управляет GPU Scheduler и не
+  останавливает `RAG_ollama`, `infinity`, `quart-core` или другие сервисы.
+- Физическое переключение карты выполняет только внешний транзакционный
+  контроллер `infra-quart` после решения Scheduler и завершения активных задач.
+- Порт `8188` в этой задаче не переносится на постоянно работающий управляющий
+  шлюз — это отдельная интеграционная задача.
+- Прямой `docker compose up` без preflight проверяет только непустоту
+  переменной, но не формат и не существование UUID. Для production-пути
+  использовать `scripts/compose-up.sh`.
+
+### 9.6. Контракт с транзакционным контроллером infra-quart
+
+Контроллер — единственный, кто решает, какая карта достаётся ComfyUI. Репозиторий
+`comfyui-config` предоставляет только параметризованный запуск, не Scheduler и не
+API аренды.
+
+Входные данные контроллера:
+
+- `COMFYUI_GPU_UUID` — обязательный, канонический `GPU-<uuid>`; контроллер
+  обязан получать его из свежего `nvidia-smi --query-gpu=uuid` и никогда не
+  передавать индекс `0`/`1`.
+- опционально `-f docker-compose.minimax.yml` для режима MiniMax-H3.
+
+Ожидаемая последовательность:
+
+1. Scheduler `quart-core` закрывает допуск и подтверждает завершение учтённых задач.
+   Само подтверждение drain не разрешает физическую остановку: контроллер отдельно
+   проверяет всех участников, здоровье второй карты, владение и освобождение GPU.
+2. Контроллер `infra-quart` устанавливает `COMFYUI_GPU_UUID` в окружении
+   явно (без fallback на `.env`; обёртка игнорирует этот файл) и вызывает `scripts/preflight-gpu.sh` либо
+   сразу `scripts/compose-up.sh`.
+3. `scripts/compose-up.sh` проверяет UUID и выполняет
+   фиксированную команду из раздела 9.4. Перед запуском контроллер отдельно
+   подтверждает владение картой, отсутствие активной работы и точный image ID.
+4. Контроллер подтверждает результат: `docker inspect comfyui` →
+   `HostConfig.DeviceRequests[0].DeviceIDs == [COMFYUI_GPU_UUID]`, а
+   `docker exec comfyui nvidia-smi --query-gpu=uuid --format=csv,noheader`
+   возвращает тот же UUID.
+5. Откат/возврат карты: контроллер снова задаёт предыдущий UUID и повторяет
+   шаги 2–4. Репозиторий не хранит состояние аренды.
+
+Коды `preflight-gpu.sh` — часть контракта: `0` успех, `2` нет/пусто/формат,
+`3` ошибка/отсутствие/неоднозначность инвентаризации, `4` карты нет.
+
+### 9.7. Что пока не проверено
+
+- Физическое переключение между картами не выполнялось и не должно выполняться
+  в рамках этой задачи.
+- Контейнер не запускался на второй карте: production-контейнеры не
+  останавливались и не пересоздавались.
+- Успешная валидация `docker compose config` — это проверка конфигурации, а не
+  доказательство физического выбора GPU. Физические тесты выполняет архитектор
+  на приёмке.
+- Не проверялась одновременная аренда/дрейн обеих карт Scheduler-ом.
+- CI проверяет синтаксис, контракт обёртки и реальную конфигурацию Compose с синтетическими UUID; не доказывает физический запуск или владение GPU.
+
+### 9.8. Аудит: обход Scheduler через `RAG_ollama`
+
+- Нода `comfyui-ollama` принимает произвольный URL Ollama; по умолчанию —
+  `http://127.0.0.1:11434`, но workflow может указать `http://RAG_ollama:11434`.
+- Compose намеренно подключает `internal_net`, где имя `RAG_ollama` резолвится,
+  поэтому такой вызов технически возможен и идёт напрямую в RAG-контур, минуя
+  решение GPU Scheduler и транзакционный контроллер.
+- В этой задаче маршрутизация не исправляется. Рекомендация архитектору:
+  ограничить сетевой доступ ComfyUI к `RAG_ollama`, ввести аутентификацию или
+  запретить произвольные URL в нодах. Это должно решаться на уровне интеграции,
+  а не в конфиге образа.
